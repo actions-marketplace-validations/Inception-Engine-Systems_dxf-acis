@@ -17,16 +17,18 @@ Zero external dependencies (Python 3 stdlib only). Supports:
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import re
 import struct
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from .nurbs import (
     SurfaceUVProjector,
+    _detect_linear_v_extrusion,
     build_acis_subtype_table,
     eval_bspline_curve,
     eval_bspline_pcurve,
@@ -1301,6 +1303,9 @@ def _bridge_holes_2d(
 
 def _ear_clip_2d(ring_vids: list[int], uv_map: dict[int, Vec2]) -> list[tuple[int, int, int]]:
     """Triangulate a simple 2D polygon (including coincident hole-bridge rings) via ear clipping."""
+    _fast = _cdt_loops_2d(ring_vids, [], uv_map)  # constrained Delaunay when shapely is installed
+    if _fast is not None:
+        return _fast
     poly = list(ring_vids)
     cleaned: list[int] = []
     for vid in poly:
@@ -1381,6 +1386,462 @@ def _ear_clip_2d(ring_vids: list[int], uv_map: dict[int, Vec2]) -> list[tuple[in
 # ---------------------------------------------------------------------------
 
 
+# --- Trimmed-face triangulation and refinement ----------------------------------------------------------------
+# Mean deviation allowed between the triangles and the true surface, relative to the face size, and the triangle
+# budget per face. Spline surfaces are evaluated in pure Python, so they get a looser setting.
+_SAG_REL = 2e-5
+_MAX_FACE_TRIS = 20000
+_SAG_REL_SPLINE = 5e-5
+_MAX_FACE_TRIS_SPLINE = 4000
+
+
+def _zigzag_sliver(loop: list[int], pts: dict[int, Vec3]) -> list[tuple[int, int, int]] | None:
+    """Triangulation for a sliver face (two nearly coincident boundary chains, e.g. a tolerant lens face whose
+    outline crosses itself in parameter space): walk both sides from one tip in a zig-zag. Every boundary edge is
+    used exactly once, so the mesh stays closed. Returns None when the loop is not a sliver."""
+    n = len(loop)
+    if n < 3 or len(set(loop)) != n:
+        return None
+    per = sum(_v_len(_v_sub(pts[loop[i]], pts[loop[(i + 1) % n]])) for i in range(n))
+    if per <= 0.0:
+        return None
+    best: tuple[float, list[tuple[int, int, int]]] | None = None
+    step = max(1, n // 120)
+    for s0 in range(0, n, step):
+        v = loop[s0:] + loop[:s0]
+        lo, hi = 0, n - 1
+        tris: list[tuple[int, int, int]] = []
+        area = 0.0
+        while hi - lo >= 2:
+            tris.append((v[lo], v[lo + 1], v[hi]))
+            lo += 1
+            if hi - lo >= 2:
+                tris.append((v[lo], v[hi - 1], v[hi]))
+                hi -= 1
+        for a, b, c in tris:
+            area += 0.5 * _v_len(_v_cross(_v_sub(pts[b], pts[a]), _v_sub(pts[c], pts[a])))
+        if best is None or area < best[0]:
+            best = (area, tris)
+    if best is None or best[0] > 0.02 * per * per / (4.0 * math.pi):
+        return None
+    return best[1]
+
+
+def _best_plane_uv(ids: list[int], pts: dict[int, Vec3]) -> dict[int, Vec2] | None:
+    """2D coordinates of 3D points in their best-fit plane (for triangulating a face whose own parameter
+    coordinates are unusable)."""
+    try:
+        import numpy as _np
+    except Exception:  # noqa: BLE001
+        return None
+    p = _np.asarray([pts[i] for i in ids], dtype=_np.float64)
+    c = p.mean(axis=0)
+    try:
+        _u, _s, vt = _np.linalg.svd(p - c, full_matrices=False)
+    except Exception:  # noqa: BLE001
+        return None
+    q = (p - c) @ vt[:2].T
+    return {i: (float(x), float(y)) for i, (x, y) in zip(ids, q)}
+
+
+_CDT_WHY = [""]
+
+
+def _cdt_loops_2d(
+    outer: list[int], holes: list[list[int]], uv_map: dict[int, Vec2]
+) -> list[tuple[int, int, int]] | None:
+    _CDT_WHY[0] = ""
+    r = _cdt_loops_2d_impl(outer, holes, uv_map)
+    if r is None and _CDT_WHY[0].startswith("two vertices"):
+        # Consecutive boundary vertices at the same position (a zero-length edge, e.g. two tolerant vertices on
+        # one point). Triangulate without the repeats, then hang each repeat on with a zero-area triangle so
+        # that its two boundary edges still exist and the neighbouring faces keep matching.
+        def _dedupe(ring: list[int]) -> tuple[list[int], list[tuple[int, int]]]:
+            kept: list[int] = []
+            dropped: list[tuple[int, int]] = []
+            for v in ring:
+                if kept and uv_map[v] == uv_map[kept[-1]]:
+                    dropped.append((kept[-1], v))
+                else:
+                    kept.append(v)
+            while len(kept) >= 2 and uv_map[kept[0]] == uv_map[kept[-1]]:
+                dropped.append((kept[-2], kept.pop()))
+            return kept, dropped
+
+        rings2 = []
+        drops = []
+        for ring in [outer] + list(holes):
+            k, d = _dedupe(list(ring))
+            rings2.append(k)
+            drops.append(d)
+        if any(drops) and len(rings2[0]) >= 3:
+            r = _cdt_loops_2d_impl(rings2[0], [x for x in rings2[1:] if len(x) >= 3], uv_map)
+            if r is not None:
+                for ring, d in zip(rings2, drops):
+                    cur = list(ring)
+                    for prev, rep in reversed(d):
+                        i = cur.index(prev)
+                        nxt = cur[(i + 1) % len(cur)]
+                        r.append((prev, rep, nxt))
+                        cur.insert(i + 1, rep)
+    return r
+
+
+def _delaunay_flips(
+    tris: list[tuple[int, int, int]], ring: list[int], uv_map: dict[int, Vec2]
+) -> list[tuple[int, int, int]]:
+    """Lawson edge flips: make a triangulation of a polygon constrained Delaunay without moving or adding vertices.
+
+    Ear clipping of a convex outline gives a fan of long slivers; refining those onto a curved surface needs far
+    more triangles than refining a Delaunay triangulation. The edges of `ring` (outline and hole bridges) are never
+    flipped. Without shapely this gives the same kind of triangulation as _cdt_loops_2d.
+    """
+    tl = [tuple(t) for t in tris]
+    locked = {(a, b) if a < b else (b, a) for a, b in zip(ring, ring[1:] + ring[:1])}
+
+    def _orient(a: int, b: int, c: int) -> float:
+        pa, pb, pc = uv_map[a], uv_map[b], uv_map[c]
+        return (pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0])
+
+    def _d2(a: int, b: int) -> float:
+        pa, pb = uv_map[a], uv_map[b]
+        return (pa[0] - pb[0]) ** 2 + (pa[1] - pb[1]) ** 2
+
+    def _should_flip(a: int, b: int, c: int, d: int) -> bool:
+        """d lies inside the circumcircle of (a, b, c); on the circle (cocircular points, e.g. a circular outline,
+        where every triangulation is Delaunay) the shorter diagonal c-d wins, which avoids a fan of slivers."""
+        pa, pb, pc, pd = uv_map[a], uv_map[b], uv_map[c], uv_map[d]
+        rows = []
+        for p in (pa, pb, pc):
+            dx, dy = p[0] - pd[0], p[1] - pd[1]
+            rows.append((dx, dy, dx * dx + dy * dy))
+        (ax, ay, a2), (bx, by, b2), (cx, cy, c2) = rows
+        det = ax * (by * c2 - b2 * cy) - ay * (bx * c2 - b2 * cx) + a2 * (bx * cy - by * cx)
+        det *= 1.0 if _orient(a, b, c) > 0.0 else -1.0
+        eps = 1e-9 * max(abs(a2), abs(b2), abs(c2), 1e-300) ** 2
+        if det > eps:
+            return True
+        return det > -eps and _d2(c, d) < (1.0 - 1e-9) * _d2(a, b)
+
+    e2t: dict[tuple[int, int], list[int]] = {}
+
+    def _key(a: int, b: int) -> tuple[int, int]:
+        return (a, b) if a < b else (b, a)
+
+    for ti, (a, b, c) in enumerate(tl):
+        for e in (_key(a, b), _key(b, c), _key(c, a)):
+            e2t.setdefault(e, []).append(ti)
+    stack = [e for e, ts in e2t.items() if len(ts) == 2 and e not in locked]
+    guard = 20 * len(tl) + 100
+    while stack and guard > 0:
+        guard -= 1
+        e = stack.pop()
+        ts = e2t.get(e)
+        if ts is None or len(ts) != 2 or e in locked:
+            continue
+        t1, t2 = tl[ts[0]], tl[ts[1]]
+        a, b = e
+        c = next(v for v in t1 if v not in e)
+        d = next(v for v in t2 if v not in e)
+        if c == d or not _should_flip(a, b, c, d):
+            continue
+        # the quad a-c-b-d must be strictly convex for the flip to give two valid triangles
+        if _orient(c, d, a) * _orient(c, d, b) >= 0.0 or _orient(a, b, c) * _orient(a, b, d) >= 0.0:
+            continue
+        s1 = 1.0 if _orient(*t1) > 0.0 else -1.0
+        n1 = (c, d, a) if _orient(c, d, a) * s1 > 0.0 else (d, c, a)
+        n2 = (d, c, b) if _orient(d, c, b) * s1 > 0.0 else (c, d, b)
+        i1, i2 = ts
+        for tri in (t1, t2):
+            for k in (_key(tri[0], tri[1]), _key(tri[1], tri[2]), _key(tri[2], tri[0])):
+                lst = e2t.get(k)
+                if lst is not None:
+                    for ti in (i1, i2):
+                        if ti in lst:
+                            lst.remove(ti)
+                    if not lst:
+                        del e2t[k]
+        tl[i1], tl[i2] = n1, n2
+        for ti, tri in ((i1, n1), (i2, n2)):
+            for k in (_key(tri[0], tri[1]), _key(tri[1], tri[2]), _key(tri[2], tri[0])):
+                e2t.setdefault(k, []).append(ti)
+                if k not in locked and k != _key(c, d):
+                    stack.append(k)
+    return [tuple(t) for t in tl]  # type: ignore[misc]
+
+
+def _triangulate_loops_2d(
+    outer: list[int], holes: list[list[int]], uv_map: dict[int, Vec2]
+) -> list[tuple[int, int, int]] | None:
+    """Constrained Delaunay triangulation: with shapely when installed, otherwise ear clipping plus edge flips."""
+    tris = _cdt_loops_2d(outer, holes, uv_map)
+    if tris is None:
+        combined = _bridge_holes_2d(outer, holes, uv_map) if holes else outer
+        tris = _ear_clip_2d(combined, uv_map) or None
+        if tris:
+            tris = _delaunay_flips(tris, combined, uv_map)
+    return tris
+
+
+def _cdt_loops_2d_impl(
+    outer: list[int], holes: list[list[int]], uv_map: dict[int, Vec2]
+) -> list[tuple[int, int, int]] | None:
+    """Constrained Delaunay triangulation of a polygon with holes (shapely / GEOS). Every boundary vertex is kept,
+    also collinear ones, so neighbouring faces still share their edge vertices. Returns None when shapely is not
+    installed or the result fails the checks (then the caller falls back to the ear clipper)."""
+    try:
+        import numpy as _np
+        import shapely as _sh
+    except Exception:  # noqa: BLE001
+        return None
+
+    def _clean(ring: list[int]) -> list[int]:
+        out: list[int] = []
+        for v in ring:
+            if not out or out[-1] != v:
+                out.append(v)
+        if len(out) >= 2 and out[0] == out[-1]:
+            out.pop()
+        return out
+
+    rings = [_clean(outer)] + [_clean(h) for h in holes]
+    if len(rings[0]) < 3:
+        return None
+    rings = [rings[0]] + [r for r in rings[1:] if len(r) >= 3]
+    ids = [v for r in rings for v in r]
+    if len(set(ids)) != len(ids):
+        _CDT_WHY[0] = "repeated vertex in loops"
+        return None
+    pts = _np.asarray([uv_map[v] for v in ids], dtype=_np.float64)
+    lo = pts.min(axis=0)
+    span = pts.max(axis=0) - lo
+    span[span < 1e-300] = 1.0
+    npts = (pts - lo) / span
+    key = {(float(x), float(y)): v for (x, y), v in zip(npts, ids)}
+    if len(key) != len(ids):
+        _CDT_WHY[0] = "two vertices at the same uv"
+        return None
+    try:
+        off = 0
+        rr = []
+        for r in rings:
+            rr.append(npts[off : off + len(r)])
+            off += len(r)
+        poly = _sh.Polygon(rr[0], rr[1:])
+        if not poly.is_valid:
+            from shapely.validation import explain_validity as _xv
+
+            _CDT_WHY[0] = "invalid polygon: " + _xv(poly)[:60]
+            return None
+        coll = _sh.constrained_delaunay_triangles(poly)
+        co = _sh.get_coordinates(coll)
+    except Exception:  # noqa: BLE001
+        return None
+    if len(co) < 4 or len(co) % 4 != 0:
+        return None
+    tri = co.reshape(-1, 4, 2)[:, :3, :]
+    a, b, c = tri[:, 0], tri[:, 1], tri[:, 2]
+    got = float(
+        _np.abs((b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0])).sum() * 0.5
+    )
+    want = float(poly.area)
+    if want <= 0.0 or abs(got - want) > 1e-9 * max(want, 1e-12) + 1e-15:
+        _CDT_WHY[0] = "area mismatch"
+        return None
+    out: list[tuple[int, int, int]] = []
+    used: set[int] = set()
+    for t in tri:
+        try:
+            i, j, k = (key[(float(p[0]), float(p[1]))] for p in t)
+        except KeyError:
+            _CDT_WHY[0] = "triangle vertex not a boundary vertex"
+            return None
+        if i == j or j == k or i == k:
+            return None
+        out.append((i, j, k))
+        used.update((i, j, k))
+    if len(used) != len(ids):
+        _CDT_WHY[0] = "boundary vertex unused"
+        return None
+    # GEOS can return zero-area triangles (p, q, r) when r lies exactly on the chord p-q (collinear boundary
+    # samples). Remove each one by splitting the triangle on the other side of p-q at r.
+    pt = {v: (float(x), float(y)) for (x, y), v in zip(npts, ids)}
+
+    def _cr(i: int, j: int, k: int) -> float:
+        return (pt[j][0] - pt[i][0]) * (pt[k][1] - pt[i][1]) - (pt[j][1] - pt[i][1]) * (pt[k][0] - pt[i][0])
+
+    def _d2(i: int, j: int) -> float:
+        return (pt[j][0] - pt[i][0]) ** 2 + (pt[j][1] - pt[i][1]) ** 2
+
+    for _guard in range(4 * len(out) + 16):
+        bad = next(
+            (n for n, (i, j, k) in enumerate(out) if abs(_cr(i, j, k)) <= 1e-12 * max(_d2(i, j), _d2(j, k), _d2(k, i))),
+            None,
+        )
+        if bad is None:
+            break
+        i, j, k = out.pop(bad)
+        # longest edge is the chord p-q; r is the vertex lying on it
+        p, q, r = max(((i, j, k), (j, k, i), (k, i, j)), key=lambda t: _d2(t[0], t[1]))
+        nb = next((n for n, t in enumerate(out) if p in t and q in t), None)
+        if nb is not None:
+            t = out.pop(nb)
+            out.append(tuple(r if x == p else x for x in t))  # type: ignore[arg-type]
+            out.append(tuple(r if x == q else x for x in t))  # type: ignore[arg-type]
+    else:
+        return None
+    return out
+
+
+def _refine_sag(
+    tris: list[tuple[int, int, int]],
+    uv: dict[int, Vec2],
+    pos: dict[int, Vec3],
+    locked: set[tuple[int, int]],
+    eval_fn: Any,
+    alloc: Any,
+    tol: float,
+    max_tris: int = 0,
+) -> list[tuple[int, int, int]]:
+    """Refine a face triangulation until it follows the true surface.
+
+    Each triangle is tested at its centroid and its three edge midpoints against the surface. The triangle with
+    the largest (deviation x area) is taken first and its longest edge is split at the parametric midpoint
+    (longest-edge bisection, so triangles cannot degenerate). Boundary edges are locked and never split, so
+    neighbouring faces keep sharing their vertices. Stops when the area-weighted mean deviation is below `tol`
+    or the triangle budget is used."""
+    import heapq
+
+    max_tris = max_tris or _MAX_FACE_TRIS
+    tl: list[tuple[int, int, int] | None] = list(tris)
+    e2t: dict[tuple[int, int], set[int]] = {}
+
+    def _ek(a: int, b: int) -> tuple[int, int]:
+        return (a, b) if a < b else (b, a)
+
+    def _add(ti: int) -> None:
+        a, b, c = tl[ti]  # type: ignore[misc]
+        for e in (_ek(a, b), _ek(b, c), _ek(c, a)):
+            e2t.setdefault(e, set()).add(ti)
+
+    def _rem(ti: int) -> None:
+        a, b, c = tl[ti]  # type: ignore[misc]
+        for e in (_ek(a, b), _ek(b, c), _ek(c, a)):
+            st = e2t.get(e)
+            if st is not None:
+                st.discard(ti)
+                if not st:
+                    del e2t[e]
+        tl[ti] = None
+
+    # Boundary vertices come from the edge curves and can sit off the surface by the curve fit tolerance.
+    # Deviation is measured between points that are all on the surface.
+    spos: dict[int, Vec3] = {}
+
+    def _sp(n: int) -> Vec3:
+        p = spos.get(n)
+        if p is None:
+            p = eval_fn(uv[n][0], uv[n][1])
+            spos[n] = p
+        return p
+
+    mid: dict[tuple[int, int], tuple[Vec3, Vec2, float, float]] = {}  # edge -> (surface point, uv, deviation, length)
+
+    def _mid(e: tuple[int, int]) -> tuple[Vec3, Vec2, float, float]:
+        got = mid.get(e)
+        if got is None:
+            a, b = e
+            pa, pb = _sp(a), _sp(b)
+            um = (0.5 * (uv[a][0] + uv[b][0]), 0.5 * (uv[a][1] + uv[b][1]))
+            pm = eval_fn(um[0], um[1])
+            got = (pm, um, _v_len(_v_sub(pm, _v_scale(_v_add(pa, pb), 0.5))), _v_len(_v_sub(pa, pb)))
+            mid[e] = got
+        return got
+
+    heap: list[tuple[float, int]] = []
+    tcost: dict[int, float] = {}
+    pending = 0.0
+    alive = 0
+    area_total = 0.0
+
+    def _enter(ti: int, count_area: bool = False) -> None:
+        nonlocal pending, alive, area_total
+        _add(ti)
+        alive += 1
+        a, b, c = tl[ti]  # type: ignore[misc]
+        pa, pb, pc = _sp(a), _sp(b), _sp(c)
+        ar = 0.5 * _v_len(_v_cross(_v_sub(pb, pa), _v_sub(pc, pa)))
+        if count_area:
+            area_total += ar
+        uc = ((uv[a][0] + uv[b][0] + uv[c][0]) / 3.0, (uv[a][1] + uv[b][1] + uv[c][1]) / 3.0)
+        dev = _v_len(_v_sub(eval_fn(uc[0], uc[1]), _v_scale(_v_add(_v_add(pa, pb), pc), 1.0 / 3.0)))
+        for e in (_ek(a, b), _ek(b, c), _ek(c, a)):
+            if e not in locked:
+                dev = max(dev, _mid(e)[2])
+        cst = dev * ar
+        tcost[ti] = cst
+        pending += cst
+        if cst > 0.0:
+            heapq.heappush(heap, (-cst, ti))
+
+    def _leave(ti: int) -> None:
+        nonlocal pending, alive
+        pending -= tcost.pop(ti, 0.0)
+        alive -= 1
+        _rem(ti)
+
+    def _split_edge(e: tuple[int, int]) -> None:
+        pm, um, _dev, _ln = _mid(e)
+        ea, eb = e
+        m = alloc(pm, um)
+        uv[m] = um
+        pos[m] = pm
+        spos[m] = pm
+        for tj in list(e2t.get(e, ())):
+            x, y, z = tl[tj]  # type: ignore[misc]
+            _leave(tj)
+            for t2 in (tuple(m if q == ea else q for q in (x, y, z)), tuple(m if q == eb else q for q in (x, y, z))):
+                tl.append(t2)  # type: ignore[arg-type]
+                _enter(len(tl) - 1)
+        mid.pop(e, None)
+
+    for i in range(len(tl)):
+        _enter(i, True)
+    # An interior edge between two boundary vertices is a chord of the boundary. The neighbouring face can
+    # contain the very same chord (both faces cut the same corner), and then the two faces touch along a
+    # zero-volume flap and the mesh is no longer manifold. On a curved face always split such chords.
+    bnd = {n for e in locked for n in e}
+    for e in [e for e in list(e2t.keys()) if e not in locked and e[0] in bnd and e[1] in bnd]:
+        if e in e2t:
+            _split_edge(e)
+    budget = tol * max(area_total, 1e-300)
+    while heap and alive < max_tris and pending > budget:
+        _neg, ti = heapq.heappop(heap)
+        t = tl[ti]
+        if t is None:
+            continue
+        a, b, c = t
+        cand = [e for e in (_ek(a, b), _ek(b, c), _ek(c, a)) if e not in locked]
+        if not cand:
+            # only boundary edges: put one point in the middle
+            uc = ((uv[a][0] + uv[b][0] + uv[c][0]) / 3.0, (uv[a][1] + uv[b][1] + uv[c][1]) / 3.0)
+            pc = eval_fn(uc[0], uc[1])
+            m = alloc(pc, uc)
+            uv[m] = uc
+            pos[m] = pc
+            spos[m] = pc
+            _leave(ti)
+            for t2 in ((a, b, m), (b, c, m), (c, a, m)):
+                tl.append(t2)
+                _enter(len(tl) - 1)
+            continue
+        _split_edge(max(cand, key=lambda q: _mid(q)[3]))
+    return [t for t in tl if t is not None]
+
+
+_SPAN_SEGS = 8  # samples per knot span of a spline edge
+
+
 @dataclass
 class MeshDiagnostics:
     vertex_count: int
@@ -1405,6 +1866,9 @@ class MeshResult:
     section: str = "ENTITIES"
     handle: str = ""
     source_format: str = "sat"
+    # Volume between the triangles and the true analytic surfaces (cylinder, cone, sphere, torus).
+    # Add it to the mesh volume to remove the faceting bias (a 256-gon is 0.01 % smaller than its circle).
+    volume_correction: float = 0.0
 
 
 def compute_mesh_diagnostics(
@@ -1440,6 +1904,119 @@ def compute_mesh_diagnostics(
     )
 
 
+def _resolve_vertex_positions(model: AcisModel, subtype_table: list[list[Any]]) -> dict[int, Vec3]:
+    """Repair stale vertex point coordinates when >=2 incident curves agree on a consensus endpoint."""
+    raw_pts: dict[int, Vec3] = {}
+    for vid, rec in model.records.items():
+        if _is_vertex_type(rec.entity_type):
+            pt_ref = _find_ref_by_type(model, rec, "point")
+            if pt_ref is not None and pt_ref in model.records:
+                coords = _payload_floats_and_vecs(model.records[pt_ref])
+                if len(coords) >= 3:
+                    raw_pts[vid] = (coords[0], coords[1], coords[2])
+
+    candidates: dict[int, list[tuple[int, Vec3]]] = {}
+    for eid, erec in model.records.items():
+        if not _is_edge_type(erec.entity_type):
+            continue
+        payload = _strip_entity_header(erec)
+        v_refs: list[tuple[int, int]] = []
+        for idx_i, tok in enumerate(payload):
+            if _is_ref(tok):
+                rid = tok[1]
+                if rid >= 0 and rid in model.records and _is_vertex_type(model.records[rid].entity_type):
+                    v_refs.append((idx_i, rid))
+                    if len(v_refs) == 2:
+                        break
+        if len(v_refs) < 2:
+            continue
+        (i0, v0), (i1, v1) = v_refs[0], v_refs[1]
+        if v0 == v1 or v0 not in raw_pts or v1 not in raw_pts:
+            continue
+        curve_ref = next(
+            (
+                r
+                for r in _payload_refs(erec)
+                if r >= 0 and r in model.records and model.records[r].entity_type.endswith("-curve")
+            ),
+            None,
+        )
+        if curve_ref is None:
+            continue
+        crec = model.records[curve_ref]
+        ctype = crec.entity_type
+        if ctype == "straight-curve":
+            t0 = (
+                float(payload[i0 + 1])
+                if (i0 + 1 < i1 and isinstance(payload[i0 + 1], (int, float)) and not isinstance(payload[i0 + 1], bool))
+                else None
+            )
+            t1 = (
+                float(payload[i1 + 1])
+                if (
+                    i1 + 1 < len(payload)
+                    and isinstance(payload[i1 + 1], (int, float))
+                    and not isinstance(payload[i1 + 1], bool)
+                )
+                else None
+            )
+            nums = _payload_floats_and_vecs(crec)
+            if t0 is not None and t1 is not None and abs(t1 - t0) > 1e-12 and len(nums) >= 6:
+                orig = (nums[0], nums[1], nums[2])
+                dvec = (nums[3], nums[4], nums[5])
+                if _v_len(dvec) > 1e-12:
+                    c0 = _v_add(orig, _v_scale(dvec, t0))
+                    c1 = _v_add(orig, _v_scale(dvec, t1))
+                    candidates.setdefault(v0, []).append((eid, c0))
+                    candidates.setdefault(v1, []).append((eid, c1))
+        elif ctype == "intcurve-curve":
+            bsc = parse_acis_bspline_curve(crec.tokens, subtype_table)
+            if bsc is not None:
+                c0 = eval_bspline_curve(bsc, bsc.u_min)
+                c1 = eval_bspline_curve(bsc, bsc.u_max)
+                p0, p1 = raw_pts[v0], raw_pts[v1]
+                d_fwd = _v_len(_v_sub(c0, p0)) + _v_len(_v_sub(c1, p1))
+                d_rev = _v_len(_v_sub(c0, p1)) + _v_len(_v_sub(c1, p0))
+                if d_fwd <= d_rev:
+                    candidates.setdefault(v0, []).append((eid, c0))
+                    candidates.setdefault(v1, []).append((eid, c1))
+                else:
+                    candidates.setdefault(v0, []).append((eid, c1))
+                    candidates.setdefault(v1, []).append((eid, c0))
+
+    resolved = dict(raw_pts)
+    tol = 1e-3
+    for vid, cands in candidates.items():
+        if len(cands) < 2:
+            continue
+        p_raw = raw_pts[vid]
+        if all(_v_len(_v_sub(pt, p_raw)) <= tol for _, pt in cands):
+            continue
+        # Cluster candidate endpoints from distinct edges that agree within tolerance
+        best_cluster: list[Vec3] = []
+        best_edges: set[int] = set()
+        for _, seed_pt in cands:
+            cluster_pts: list[Vec3] = []
+            cluster_edges: set[int] = set()
+            for eid, pt in cands:
+                if _v_len(_v_sub(pt, seed_pt)) <= tol:
+                    cluster_pts.append(pt)
+                    cluster_edges.add(eid)
+            if len(cluster_edges) > len(best_edges):
+                best_edges = cluster_edges
+                best_cluster = cluster_pts
+        if len(best_edges) >= 2:
+            n_c = float(len(best_cluster))
+            mean_pt = (
+                sum(p[0] for p in best_cluster) / n_c,
+                sum(p[1] for p in best_cluster) / n_c,
+                sum(p[2] for p in best_cluster) / n_c,
+            )
+            if _v_len(_v_sub(mean_pt, p_raw)) > tol:
+                resolved[vid] = mean_pt
+    return resolved
+
+
 def tessellate_acis_model(
     model: AcisModel,
     name: str = "ACIS_Solid",
@@ -1452,6 +2029,7 @@ def tessellate_acis_model(
     """Tessellate all analytic B-Rep shells in an AcisModel into a triangle mesh."""
     all_vertices: list[Vec3] = []
     all_faces: list[tuple[int, int, int]] = []
+    vol_corr = [0.0]  # volume between the triangles and the true curved surfaces
     warnings: list[str] = []
     # ACIS header unit -> mm. AutoCAD ignores this unit for DXF 3DSOLIDs (coordinates are drawing units),
     # so callers that need DXF-consistent coordinates pass apply_header_units=False.
@@ -1459,8 +2037,11 @@ def tessellate_acis_model(
     saw_double_sided = False
     saw_single_sided = False
     subtype_table = build_acis_subtype_table(model.records)
+    resolved_pts = _resolve_vertex_positions(model, subtype_table)
 
     def _get_point(vertex_rec_id: int) -> Vec3:
+        if vertex_rec_id in resolved_pts:
+            return resolved_pts[vertex_rec_id]
         vrec = model.records[vertex_rec_id]
         pt_ref = _find_ref_by_type(model, vrec, "point")
         if pt_ref is None:
@@ -1543,6 +2124,8 @@ def tessellate_acis_model(
         trans: Vec3,
         scale: float,
         flip_winding: bool,
+        target_verts: list[Vec3] | None = None,
+        target_faces: list[tuple[int, int, int]] | None = None,
     ) -> None:
         nonlocal saw_double_sided, saw_single_sided
         face_ids = _collect_shell_faces(shell_id)
@@ -1747,12 +2330,20 @@ def tessellate_acis_model(
                             mid_ks.reverse()
                         vids = [v_start_id] + [_alloc_vert(eval_bspline_curve(bsc, k)) for k in mid_ks] + [v_end_id]
                     else:
-                        span_frac = abs(t1 - t0) / max(1e-9, bsc.u_max - bsc.u_min)
-                        base_segs = max(8, min(angular_segments, len(bsc.distinct_knots) * 4))
-                        n_seg = max(6, round(base_segs * max(0.35, span_frac)))
+                        # Sample every knot span separately. Sampling the whole curve uniformly in parameter left
+                        # short spans of an unevenly knotted intersection curve (terrain cut by a plane) without a
+                        # sample, and the boundary was cut short.
+                        lo_t, hi_t = min(t0, t1), max(t0, t1)
+                        brk = [lo_t] + [k for k in bsc.distinct_knots if lo_t + 1e-9 < k < hi_t - 1e-9] + [hi_t]
+                        ts: list[float] = []
+                        for k0, k1 in itertools.pairwise(brk):
+                            for step in range(_SPAN_SEGS):
+                                ts.append(k0 + (k1 - k0) * (step / _SPAN_SEGS))
+                        ts = ts[1:]
+                        if t1 < t0:
+                            ts.reverse()
                         vids = [v_start_id]
-                        for step in range(1, n_seg):
-                            tk = t0 + (t1 - t0) * (step / n_seg)
+                        for tk in ts:
                             vids.append(_alloc_vert(eval_bspline_curve(bsc, tk)))
                         vids.append(v_start_id if is_closed_loop else v_end_id)
                     edge_to_vids[edge_id] = vids
@@ -1890,7 +2481,62 @@ def tessellate_acis_model(
             else:
                 local_faces.append((v0, v1, v2))
 
+        def _emit_oriented(items: list[tuple[int, int, int, Vec3]]) -> None:
+            """Emit the triangles of one smooth face with a consistent winding.
+
+            The expected normal of a triangle is the surface normal at the centroid of its (u, v) nodes. Near the
+            apex of a cone or across the seam of a periodic surface that centroid can lie on the opposite side of the
+            surface, and the triangle is wound inward. So the winding is propagated over shared edges from the
+            triangle whose own normal agrees best with the surface, and a connected patch is flipped as a whole when
+            the surface normals say, on balance, that it faces inward.
+            """
+            tris = [(a, b, c) for a, b, c, _n in items if len({a, b, c}) == 3]
+            exp = [n for a, b, c, n in items if len({a, b, c}) == 3]
+            if not tris:
+                return
+            agree = [
+                _v_dot(_tri_normal(local_verts[a], local_verts[b], local_verts[c]), n)
+                for (a, b, c), n in zip(tris, exp)
+            ]
+            e2t: dict[tuple[int, int], list[int]] = {}
+            for i, (a, b, c) in enumerate(tris):
+                for p, q in ((a, b), (b, c), (c, a)):
+                    e2t.setdefault((p, q) if p < q else (q, p), []).append(i)
+            state = [0] * len(tris)  # +1: keep the listed order, -1: reverse it
+            comps: list[list[int]] = []
+            for seed in sorted(range(len(tris)), key=lambda i: -abs(agree[i])):
+                if state[seed]:
+                    continue
+                state[seed] = 1 if agree[seed] >= 0.0 else -1
+                comp = [seed]
+                stack = [seed]
+                while stack:
+                    t0 = stack.pop()
+                    a, b, c = tris[t0]
+                    if state[t0] < 0:
+                        b, c = c, b
+                    for p, q in ((a, b), (b, c), (c, a)):  # directed edges of t0 as emitted
+                        nb = e2t[(p, q) if p < q else (q, p)]
+                        if len(nb) != 2:
+                            continue
+                        u = nb[0] if nb[1] == t0 else nb[1]
+                        if state[u]:
+                            continue
+                        ua, ub, uc = tris[u]
+                        # u must run along this edge the other way round (q -> p)
+                        state[u] = 1 if (q, p) in ((ua, ub), (ub, uc), (uc, ua)) else -1
+                        comp.append(u)
+                        stack.append(u)
+                comps.append(comp)
+            for comp in comps:
+                flip = -1 if sum(state[i] * agree[i] for i in comp) < 0.0 else 1
+                for i in comp:
+                    a, b, c = tris[i]
+                    local_faces.append((a, c, b) if state[i] * flip < 0 else (a, b, c))
+
+        _face_marks: list[tuple[int, int]] = []  # (face id, index of its first triangle)
         for fid in face_ids:
+            _face_marks.append((fid, len(local_faces)))
             frec = model.records[fid]
             if _face_is_double_sided(frec):
                 saw_double_sided = True
@@ -1933,8 +2579,10 @@ def tessellate_acis_model(
                 outer_idx = max(range(len(loops)), key=lambda i: abs(_signed_area_2d([uv_map[v] for v in loops[i]])))
                 outer = loops[outer_idx]
                 holes = [loops[i] for i in range(len(loops)) if i != outer_idx]
-                combined = _bridge_holes_2d(outer, holes, uv_map) if holes else outer
-                tris = _ear_clip_2d(combined, uv_map)
+                tris = _cdt_loops_2d(outer, holes, uv_map)
+                if tris is None:
+                    combined = _bridge_holes_2d(outer, holes, uv_map) if holes else outer
+                    tris = _ear_clip_2d(combined, uv_map)
                 for a, b, c in tris:
                     _emit_tri(a, b, c, n_eff)
 
@@ -1998,7 +2646,163 @@ def tessellate_acis_model(
                     n_out = _v_sub(_v_scale(radial, _cos_a), _v_scale(_axis, _sin_a))
                     return n_out if _f_fwd else _v_scale(n_out, -1.0)
 
-                if len(loops) == 1 and len(apex_vids) == 1 and len(loops[0]) >= 3:
+                # winding of each loop around the axis: +-2*pi for a ring, 0 for a patch outline / hole
+                def _cone_th(
+                    _vid: int, _root: Vec3 = root, _u: Vec3 = u_ax, _v: Vec3 = v_ax, _rt: float = ratio
+                ) -> float:
+                    _rel = _v_sub(local_verts[_vid], _root)
+                    return math.atan2(_v_dot(_rel, _v) / _rt, _v_dot(_rel, _u))
+
+                def _cone_z(_vid: int, _root: Vec3 = root, _axis: Vec3 = axis) -> float:
+                    return _v_dot(_v_sub(local_verts[_vid], _root), _axis)
+
+                _wind = []
+                for _lp in loops:
+                    _ths = [_cone_th(v) for v in _lp]
+                    _wind.append(sum(_wrap_pi(_ths[(i + 1) % len(_ths)] - _ths[i]) for i in range(len(_ths))))
+                _is_ring = [abs(w) > math.pi for w in _wind]
+
+                def _cone_refine(
+                    _tris: list,
+                    _uvm: dict,
+                    _loops: list,
+                    root: Vec3 = root,
+                    axis: Vec3 = axis,
+                    u_ax: Vec3 = u_ax,
+                    v_ax: Vec3 = v_ax,
+                    ratio: float = ratio,
+                    sin_a: float = sin_a,
+                ) -> list:
+                    """Refine boundary-only triangles onto the cylinder / cone (radius fitted from the boundary)."""
+                    _vs = [v for lp_ in _loops for v in lp_]
+                    _zz = [_uvm[v][1] for v in _vs]
+                    _rr = []
+                    for v in _vs:
+                        _rel = _v_sub(local_verts[v], root)
+                        _rr.append(math.hypot(_v_dot(_rel, u_ax), _v_dot(_rel, v_ax) / ratio))
+                    _zm = sum(_zz) / len(_zz)
+                    _rm = sum(_rr) / len(_rr)
+                    _szz = sum((z - _zm) ** 2 for z in _zz)
+                    _k = (
+                        sum((z - _zm) * (r - _rm) for z, r in zip(_zz, _rr)) / _szz
+                        if abs(sin_a) > 1e-12 and _szz > 1e-18
+                        else 0.0
+                    )
+
+                    def _ev(
+                        _th: float,
+                        _z: float,
+                        _rm: float = _rm,
+                        _k: float = _k,
+                        _zm: float = _zm,
+                        root: Vec3 = root,
+                        axis: Vec3 = axis,
+                        u_ax: Vec3 = u_ax,
+                        v_ax: Vec3 = v_ax,
+                        ratio: float = ratio,
+                    ) -> Vec3:
+                        _r = _rm + _k * (_z - _zm)
+                        return _v_add(
+                            _v_add(root, _v_scale(axis, _z)),
+                            _v_add(_v_scale(u_ax, _r * math.cos(_th)), _v_scale(v_ax, _r * ratio * math.sin(_th))),
+                        )
+
+                    _pos = {v: local_verts[v] for v in _vs}
+                    _locked = set()
+                    for lp_ in _loops:
+                        for _i in range(len(lp_)):
+                            _a, _b = lp_[_i], lp_[(_i + 1) % len(lp_)]
+                            _locked.add((_a, _b) if _a < _b else (_b, _a))
+                    _xs = list(_pos.values())
+                    _diag = _v_len(
+                        (
+                            max(p[0] for p in _xs) - min(p[0] for p in _xs),
+                            max(p[1] for p in _xs) - min(p[1] for p in _xs),
+                            max(p[2] for p in _xs) - min(p[2] for p in _xs),
+                        )
+                    )
+                    return _refine_sag(
+                        _tris, _uvm, _pos, _locked, _ev, lambda _pt, _uv: _alloc_vert(_pt), max(_SAG_REL * _diag, 1e-12)
+                    )
+
+                _done_cone = False
+                _all_v = [v for _lp in loops for v in _lp]
+                if (
+                    len(loops) >= 2
+                    and not apex_vids
+                    and not any(_is_ring)
+                    and len(set(_all_v)) == len(_all_v)
+                    and _SAG_REL > 0.0
+                ):
+                    # Patch with holes (e.g. a hole drilled through a cylinder wall): unwrap to (theta, z).
+                    _uvm: dict[int, Vec2] = {}
+                    _spans = []
+                    for _lp in loops:
+                        _prev = None
+                        _lo, _hi = 1e300, -1e300
+                        for v in _lp:
+                            _raw = _cone_th(v)
+                            _t = _raw if _prev is None else _prev + _wrap_pi(_raw - _prev)
+                            _prev = _t
+                            _uvm[v] = (_t, _cone_z(v))
+                            _lo, _hi = min(_lo, _t), max(_hi, _t)
+                        _spans.append((_lo, _hi))
+                    _oi = max(range(len(loops)), key=lambda i: abs(_signed_area_2d([_uvm[v] for v in loops[i]])))
+                    _oc = 0.5 * (_spans[_oi][0] + _spans[_oi][1])
+                    for _i, _lp in enumerate(loops):
+                        if _i == _oi:
+                            continue
+                        _c = 0.5 * (_spans[_i][0] + _spans[_i][1])
+                        _sh = 2.0 * math.pi * round((_oc - _c) / (2.0 * math.pi))
+                        if _sh:
+                            for v in _lp:
+                                _uvm[v] = (_uvm[v][0] + _sh, _uvm[v][1])
+                    _t0 = _triangulate_loops_2d(loops[_oi], [loops[i] for i in range(len(loops)) if i != _oi], _uvm)
+                    if _t0:
+                        for _a, _b, _c2 in _cone_refine(_t0, _uvm, loops):
+                            _mid = _v_scale(
+                                _v_add(_v_add(local_verts[_a], local_verts[_b]), local_verts[_c2]), 1.0 / 3.0
+                            )
+                            _emit_tri(_a, _b, _c2, _cone_expected_n(_mid))
+                        _done_cone = True
+                elif (
+                    len(loops) == 2
+                    and not apex_vids
+                    and all(_is_ring)
+                    and len(loops[0]) != len(loops[1])
+                    and min(len(loops[0]), len(loops[1])) >= 3
+                ):
+                    # Two rings with different vertex counts: walk both by angle and zip them into a strip.
+                    def _ring_walk(_lp: list[int], _w: float) -> tuple[list[int], list[float]]:
+                        # keep the loop order (a ring may contain straight segments along the axis), make the
+                        # angle increase, start at the smallest angle, and unwrap
+                        _l = list(_lp) if _w > 0 else list(reversed(_lp))
+                        _k0 = min(range(len(_l)), key=lambda _j: _cone_th(_l[_j]))
+                        _l = _l[_k0:] + _l[:_k0]
+                        _ts = [_cone_th(_l[0])]
+                        for v in _l[1:]:
+                            _ts.append(_ts[-1] + _wrap_pi(_cone_th(v) - _ts[-1]))
+                        _ts.append(_ts[0] + 2.0 * math.pi)
+                        return _l, _ts
+
+                    _r0, _t0s = _ring_walk(loops[0], _wind[0])
+                    _r1, _t1s = _ring_walk(loops[1], _wind[1])
+                    _i0 = _i1 = 0
+                    _n0, _n1 = len(_r0), len(_r1)
+                    while _i0 < _n0 or _i1 < _n1:
+                        if _i1 >= _n1 or (_i0 < _n0 and _t0s[_i0 + 1] <= _t1s[_i1 + 1]):
+                            _a, _b, _c2 = _r0[_i0 % _n0], _r0[(_i0 + 1) % _n0], _r1[_i1 % _n1]
+                            _i0 += 1
+                        else:
+                            _a, _b, _c2 = _r0[_i0 % _n0], _r1[(_i1 + 1) % _n1], _r1[_i1 % _n1]
+                            _i1 += 1
+                        _mid = _v_scale(_v_add(_v_add(local_verts[_a], local_verts[_b]), local_verts[_c2]), 1.0 / 3.0)
+                        _emit_tri(_a, _b, _c2, _cone_expected_n(_mid))
+                    _done_cone = True
+
+                if _done_cone:
+                    pass
+                elif len(loops) == 1 and len(apex_vids) == 1 and len(loops[0]) >= 3:
                     # Pointed cone with separate degenerate apex loop (Real AutoCAD 38C / 9D)
                     apex_v = apex_vids[0]
                     _, base_sorted = _ring_sorted(loops[0])
@@ -2013,8 +2817,17 @@ def tessellate_acis_model(
                     if z1 < z0:
                         r0_sorted, r1_sorted = r1_sorted, r0_sorted
                     n_ring = len(r0_sorted)
-                    p0 = local_verts[r0_sorted[0]]
-                    shift = min(range(n_ring), key=lambda s: _v_len(_v_sub(local_verts[r1_sorted[s]], p0)))
+
+                    def _ang_cone(
+                        _vid: int, _root: Vec3 = root, _u: Vec3 = u_ax, _v: Vec3 = v_ax, _rt: float = ratio
+                    ) -> float:
+                        _rel = _v_sub(local_verts[_vid], _root)
+                        return math.atan2(_v_dot(_rel, _v) / _rt, _v_dot(_rel, _u))
+
+                    # Pair the rings by angle around the axis. Pairing them by nearest
+                    # distance twists the strip when one ring is a slanted ellipse (sweep mitre).
+                    _a0 = _ang_cone(r0_sorted[0])
+                    shift = min(range(n_ring), key=lambda s: abs(_wrap_pi(_ang_cone(r1_sorted[s]) - _a0)))
                     r1_aligned = r1_sorted[shift:] + r1_sorted[:shift]
                     for k in range(n_ring):
                         kn = (k + 1) % n_ring
@@ -2034,7 +2847,15 @@ def tessellate_acis_model(
                     tol = 1e-4 * max(1.0, z_max - z_min)
                     top_vids = [v for v, zv in zip(lp, zs) if abs(zv - z_max) <= tol]
                     bot_vids = [v for v, zv in zip(lp, zs) if abs(zv - z_min) <= tol]
-                    if len(top_vids) == 1 and len(bot_vids) >= 3:
+
+                    def _on_axis(_vid: int, _root: Vec3 = root, _axis: Vec3 = axis, _r: float = maj_len) -> bool:
+                        # a single highest / lowest vertex is an apex only if it lies on the axis.
+                        # Otherwise it is just the top of a wavy trimming curve and the fan would be wrong.
+                        _rel = _v_sub(local_verts[_vid], _root)
+                        _rad = _v_sub(_rel, _v_scale(_axis, _v_dot(_rel, _axis)))
+                        return _v_len(_rad) <= 1e-6 * max(1.0, _r)
+
+                    if len(top_vids) == 1 and len(bot_vids) >= 3 and _on_axis(top_vids[0]):
                         apex_v = top_vids[0]
                         _, base_sorted = _ring_sorted(bot_vids)
                         for k in range(len(base_sorted)):
@@ -2044,7 +2865,7 @@ def tessellate_acis_model(
                                 _v_add(_v_add(local_verts[v0], local_verts[v1]), local_verts[apex_v]), 1.0 / 3.0
                             )
                             _emit_tri(v0, v1, apex_v, _cone_expected_n(mid))
-                    elif len(bot_vids) == 1 and len(top_vids) >= 3:
+                    elif len(bot_vids) == 1 and len(top_vids) >= 3 and _on_axis(bot_vids[0]):
                         apex_v = bot_vids[0]
                         _, base_sorted = _ring_sorted(top_vids)
                         for k in range(len(base_sorted)):
@@ -2096,6 +2917,65 @@ def tessellate_acis_model(
                                 _emit_tri(a, b, c, _cone_expected_n(mid))
                         else:
                             tris = _ear_clip_2d(lp, uv_cyl)
+                            if tris and _SAG_REL > 0.0 and len(set(lp)) == len(lp):
+                                # the boundary-only triangles cut straight through the cylinder / cone.
+                                # Refine them onto the surface. Radius as a linear function of height is fitted
+                                # from the boundary points, so no sign convention of the cone angle is needed.
+                                _rr = []
+                                for _vid in lp:
+                                    _rel = _v_sub(local_verts[_vid], root)
+                                    _rr.append(math.hypot(_v_dot(_rel, u_ax), _v_dot(_rel, v_ax) / ratio))
+                                _zm = sum(zs) / len(zs)
+                                _rm = sum(_rr) / len(_rr)
+                                _szz = sum((z - _zm) ** 2 for z in zs)
+                                _k = (
+                                    sum((z - _zm) * (r - _rm) for z, r in zip(zs, _rr)) / _szz
+                                    if abs(sin_a) > 1e-12 and _szz > 1e-18
+                                    else 0.0
+                                )
+
+                                def _ev_cone(
+                                    _th: float,
+                                    _z: float,
+                                    _root: Vec3 = root,
+                                    _axis: Vec3 = axis,
+                                    _u: Vec3 = u_ax,
+                                    _v: Vec3 = v_ax,
+                                    _ratio: float = ratio,
+                                    _r0: float = _rm,
+                                    _z0: float = _zm,
+                                    _kk: float = _k,
+                                ) -> Vec3:
+                                    _r = _r0 + _kk * (_z - _z0)
+                                    return _v_add(
+                                        _v_add(_root, _v_scale(_axis, _z)),
+                                        _v_add(
+                                            _v_scale(_u, _r * math.cos(_th)), _v_scale(_v, _r * _ratio * math.sin(_th))
+                                        ),
+                                    )
+
+                                _pos = {v: local_verts[v] for v in lp}
+                                _locked = set()
+                                for _i in range(len(lp)):
+                                    _a, _b = lp[_i], lp[(_i + 1) % len(lp)]
+                                    _locked.add((_a, _b) if _a < _b else (_b, _a))
+                                _xs = list(_pos.values())
+                                _diag = _v_len(
+                                    (
+                                        max(p[0] for p in _xs) - min(p[0] for p in _xs),
+                                        max(p[1] for p in _xs) - min(p[1] for p in _xs),
+                                        max(p[2] for p in _xs) - min(p[2] for p in _xs),
+                                    )
+                                )
+                                tris = _refine_sag(
+                                    tris,
+                                    uv_cyl,
+                                    _pos,
+                                    _locked,
+                                    _ev_cone,
+                                    lambda _pt, _uv: _alloc_vert(_pt),
+                                    max(_SAG_REL * _diag, 1e-12),
+                                )
                             if tris:
                                 for a, b, c in tris:
                                     mid = _v_scale(
@@ -2116,7 +2996,173 @@ def tessellate_acis_model(
                 center = (nums[0], nums[1], nums[2])
                 rad = abs(float(nums[3]))
                 sign = 1.0 if f_fwd else -1.0
+                if (
+                    loops
+                    and _SAG_REL > 0.0
+                    and len({v for lp_ in loops for v in lp_}) == sum(len(lp_) for lp_ in loops)
+                ):
+                    # Trimmed sphere face by stereographic projection. Unwrapping the loops in (longitude, latitude)
+                    # about the z axis breaks when the face contains a pole or its boundary circles the axis (a
+                    # sphere sliced by a plane gave a 95 % wrong volume).
+                    # The side of the boundary the face lies on comes from the loop direction (face on the left).
+                    _ax = _ay = _az = 0.0
+                    for lp_ in loops:
+                        for _i in range(len(lp_)):
+                            _p = _v_sub(local_verts[lp_[_i]], center)
+                            _q = _v_sub(local_verts[lp_[(_i + 1) % len(lp_)]], center)
+                            _c = _v_cross(_p, _q)
+                            _ax += _c[0]
+                            _ay += _c[1]
+                            _az += _c[2]
+                    _d = _v_norm(_v_scale((_ax, _ay, _az), sign))
+                    if _v_len(_d) > 0.5:
+                        _su, _sv, _ = _plane_basis(_d)
+
+                        def _st_fwd(
+                            _pt: Vec3, _d: Vec3 = _d, _su: Vec3 = _su, _sv: Vec3 = _sv, center: Vec3 = center
+                        ) -> Vec2:
+                            _r = _v_sub(_pt, center)
+                            _l = max(_v_len(_r), 1e-300)
+                            _den = 1.0 + _v_dot(_r, _d) / _l
+                            if _den < 1e-9:
+                                raise ValueError("boundary passes through the projection pole")
+                            return (_v_dot(_r, _su) / _l / _den, _v_dot(_r, _sv) / _l / _den)
+
+                        def _st_inv(
+                            _x: float,
+                            _y: float,
+                            _d: Vec3 = _d,
+                            _su: Vec3 = _su,
+                            _sv: Vec3 = _sv,
+                            center: Vec3 = center,
+                            rad: float = rad,
+                        ) -> Vec3:
+                            _s2 = _x * _x + _y * _y
+                            _k = rad / (1.0 + _s2)
+                            return _v_add(
+                                center,
+                                _v_add(
+                                    _v_add(_v_scale(_su, 2.0 * _x * _k), _v_scale(_sv, 2.0 * _y * _k)),
+                                    _v_scale(_d, (1.0 - _s2) * _k),
+                                ),
+                            )
+
+                        try:
+                            _uvm = {v: _st_fwd(local_verts[v]) for lp_ in loops for v in lp_}
+                            _oi = max(
+                                range(len(loops)), key=lambda i: abs(_signed_area_2d([_uvm[v] for v in loops[i]]))
+                            )
+                            _t0 = _triangulate_loops_2d(
+                                loops[_oi], [loops[i] for i in range(len(loops)) if i != _oi], _uvm
+                            )
+                        except ValueError:
+                            _t0 = None
+                        if _t0:
+                            _pos = {v: local_verts[v] for lp_ in loops for v in lp_}
+                            _locked = set()
+                            for lp_ in loops:
+                                for _i in range(len(lp_)):
+                                    _a, _b = lp_[_i], lp_[(_i + 1) % len(lp_)]
+                                    _locked.add((_a, _b) if _a < _b else (_b, _a))
+                            _cap_items: list[tuple[int, int, int, Vec3]] = []
+                            for _a, _b, _c2 in _refine_sag(
+                                _t0,
+                                _uvm,
+                                _pos,
+                                _locked,
+                                _st_inv,
+                                lambda _pt, _uv: _alloc_vert(_pt),
+                                max(_SAG_REL * 2.0 * rad, 1e-12),
+                            ):
+                                _mid = _v_scale(
+                                    _v_add(_v_add(local_verts[_a], local_verts[_b]), local_verts[_c2]), 1.0 / 3.0
+                                )
+                                _cap_items.append((_a, _b, _c2, _v_scale(_v_sub(_mid, center), sign)))
+                            _emit_oriented(_cap_items)
+                            continue
                 if loops:
+                    # Single planar circular cut loop on a sphere: stitch exact boundary loop rings up to cap apex
+                    if len(loops) == 1 and len(loops[0]) >= 3:
+                        lp0 = loops[0]
+                        n_lp0 = len(lp0)
+                        nx = ny = nz = 0.0
+                        for i in range(n_lp0):
+                            pa = local_verts[lp0[i]]
+                            pb = local_verts[lp0[(i + 1) % n_lp0]]
+                            nx += (pa[1] - pb[1]) * (pa[2] + pb[2])
+                            ny += (pa[2] - pb[2]) * (pa[0] + pb[0])
+                            nz += (pa[0] - pb[0]) * (pa[1] + pb[1])
+                        n_len = _v_len((nx, ny, nz))
+                        if n_len > 1e-12:
+                            n_cut = (nx / n_len, ny / n_len, nz / n_len)
+                            hs = [_v_dot(_v_sub(local_verts[v], center), n_cut) for v in lp0]
+                            h_mean = sum(hs) / n_lp0
+                            planar_tol = max(1e-3 * rad, 1e-5)
+                            if max(abs(h - h_mean) for h in hs) <= planar_tol:
+                                vote = 0.0
+                                for i in range(n_lp0):
+                                    pa = local_verts[lp0[i]]
+                                    pb = local_verts[lp0[(i + 1) % n_lp0]]
+                                    seg_d = _v_sub(pb, pa)
+                                    if _v_len(seg_d) <= 1e-12:
+                                        continue
+                                    mid = _v_scale(_v_add(pa, pb), 0.5)
+                                    out_n = _v_scale(_v_norm(_v_sub(mid, center)), sign)
+                                    vote += _v_dot(_v_cross(out_n, _v_norm(seg_d)), n_cut)
+                                pole_dir = n_cut if vote >= 0.0 else _v_scale(n_cut, -1.0)
+                                h_signed = _v_dot(_v_sub(local_verts[lp0[0]], center), pole_dir)
+                                u_cap, v_cap, _ = _plane_basis(pole_dir)
+                                phi_cut = math.asin(max(-1.0, min(1.0, h_signed / max(rad, 1e-12))))
+                                sweep = 0.5 * math.pi - phi_cut
+                                if sweep > 1e-6:
+                                    n_rings = max(4, round((angular_segments / 2.0) * (sweep / math.pi)))
+                                    thetas = [
+                                        math.atan2(
+                                            _v_dot(_v_sub(local_verts[v], center), v_cap),
+                                            _v_dot(_v_sub(local_verts[v], center), u_cap),
+                                        )
+                                        for v in lp0
+                                    ]
+                                    ring_prev = list(lp0)
+                                    for ir in range(1, n_rings):
+                                        phi = phi_cut + sweep * (ir / float(n_rings))
+                                        r_xy = rad * math.cos(phi)
+                                        z_c = rad * math.sin(phi)
+                                        ring_curr: list[int] = []
+                                        for th in thetas:
+                                            radial = _v_add(
+                                                _v_scale(u_cap, r_xy * math.cos(th)),
+                                                _v_scale(v_cap, r_xy * math.sin(th)),
+                                            )
+                                            ring_curr.append(
+                                                _alloc_vert(_v_add(center, _v_add(radial, _v_scale(pole_dir, z_c))))
+                                            )
+                                        for i in range(n_lp0):
+                                            inext = (i + 1) % n_lp0
+                                            a0, a1 = ring_prev[i], ring_prev[inext]
+                                            b0, b1 = ring_curr[i], ring_curr[inext]
+                                            mid = _v_scale(
+                                                _v_add(
+                                                    _v_add(local_verts[a0], local_verts[a1]),
+                                                    _v_add(local_verts[b0], local_verts[b1]),
+                                                ),
+                                                0.25,
+                                            )
+                                            exp_n = _v_scale(_v_sub(mid, center), sign)
+                                            _emit_tri(a0, a1, b1, exp_n)
+                                            _emit_tri(a0, b1, b0, exp_n)
+                                        ring_prev = ring_curr
+                                    apex_vid = _alloc_vert(_v_add(center, _v_scale(pole_dir, rad)))
+                                    for i in range(n_lp0):
+                                        inext = (i + 1) % n_lp0
+                                        a0, a1 = ring_prev[i], ring_prev[inext]
+                                        mid = _v_scale(
+                                            _v_add(_v_add(local_verts[a0], local_verts[a1]), local_verts[apex_vid]),
+                                            1.0 / 3.0,
+                                        )
+                                        _emit_tri(a0, a1, apex_vid, _v_scale(_v_sub(mid, center), sign))
+                                    continue
+
                     # Trimmed sphere-surface: unwrap loops in spherical (theta, phi) + interior curved refinement
                     node_to_vid: dict[int, int] = {}
                     uv_nodes: dict[int, Vec2] = {}
@@ -2387,6 +3433,89 @@ def tessellate_acis_model(
                     continue
 
                 # Trimmed NURBS surface (handles arbitrary holes, periodic seams & curved interior refinement!)
+                lin_ext = _detect_linear_v_extrusion(bss)
+                if lin_ext is not None:
+                    dv_ext, dv_len = lin_ext
+                    p0_ref = bss.poles[0][0]
+                    inv_dv2 = 1.0 / (dv_len * dv_len)
+                    s_vals = [_v_dot(_v_sub(local_verts[vid], p0_ref), dv_ext) * inv_dv2 for lp in loops for vid in lp]
+                    if s_vals and (min(s_vals) < -1e-3 or max(s_vals) > 1.0 + 1e-3):
+                        # Extrapolate linear-in-v ruled/extruded spline along dv (e.g., sumsur/skinsur trimmed past [0,1])
+                        base_proj = SurfaceUVProjector(bss, grid_n=13)
+                        node_to_vid_e: dict[int, int] = {}
+                        uv_nodes_e: dict[int, Vec2] = {}
+                        node_loops_e: list[list[int]] = []
+                        nid_e = 0
+                        for lp in loops:
+                            n_lp_e: list[int] = []
+                            prev_u: float | None = None
+                            for vid in lp:
+                                pt = local_verts[vid]
+                                s_par = _v_dot(_v_sub(pt, p0_ref), dv_ext) * inv_dv2
+                                pt_base = _v_sub(pt, _v_scale(dv_ext, s_par))
+                                hint_uv = (prev_u, bss.v_min) if prev_u is not None else None
+                                u_par, _ = base_proj.project(pt_base, hint=hint_uv)
+                                prev_u = u_par
+                                node_to_vid_e[nid_e] = vid
+                                uv_nodes_e[nid_e] = (u_par, s_par)
+                                n_lp_e.append(nid_e)
+                                nid_e += 1
+                            node_loops_e.append(n_lp_e)
+                        if len(node_loops_e) == 1:
+                            lp0_e = node_loops_e[0]
+                            s_all = [uv_nodes_e[nd][1] for nd in lp0_e]
+                            s_lo, s_hi = min(s_all), max(s_all)
+                            tol_s = 1e-3 * max(1.0, s_hi - s_lo)
+                            c_lo = sorted(
+                                [nd for nd in lp0_e if abs(uv_nodes_e[nd][1] - s_lo) <= tol_s],
+                                key=lambda nd: uv_nodes_e[nd][0],
+                            )
+                            c_hi = sorted(
+                                [nd for nd in lp0_e if abs(uv_nodes_e[nd][1] - s_hi) <= tol_s],
+                                key=lambda nd: uv_nodes_e[nd][0],
+                            )
+                            if len(c_lo) >= 2 and len(c_hi) >= 2 and len(c_lo) + len(c_hi) == len(lp0_e):
+                                ib, it = 0, 0
+                                while ib < len(c_lo) - 1 or it < len(c_hi) - 1:
+                                    if ib == len(c_lo) - 1:
+                                        a, b, c = c_lo[ib], c_hi[it + 1], c_hi[it]
+                                        it += 1
+                                    elif (
+                                        it == len(c_hi) - 1
+                                        or uv_nodes_e[c_lo[ib + 1]][0] <= uv_nodes_e[c_hi[it + 1]][0]
+                                    ):
+                                        a, b, c = c_lo[ib], c_lo[ib + 1], c_hi[it]
+                                        ib += 1
+                                    else:
+                                        a, b, c = c_lo[ib], c_hi[it + 1], c_hi[it]
+                                        it += 1
+                                    v0, v1, v2 = node_to_vid_e[a], node_to_vid_e[b], node_to_vid_e[c]
+                                    if len({v0, v1, v2}) == 3:
+                                        um = (uv_nodes_e[a][0] + uv_nodes_e[b][0] + uv_nodes_e[c][0]) / 3.0
+                                        _emit_tri(
+                                            v0, v1, v2, _v_scale(eval_bspline_surface_normal(bss, um, bss.v_min), sign)
+                                        )
+                                continue
+                        outer_i = max(
+                            range(len(node_loops_e)),
+                            key=lambda i: abs(_signed_area_2d([uv_nodes_e[v] for v in node_loops_e[i]])),
+                        )
+                        outer_e = node_loops_e[outer_i]
+                        holes_e = [node_loops_e[i] for i in range(len(node_loops_e)) if i != outer_i]
+                        comb_e = _bridge_holes_2d(outer_e, holes_e, uv_nodes_e) if holes_e else outer_e
+                        tris_e = _ear_clip_2d(comb_e, uv_nodes_e)
+                        for a, b, c in tris_e:
+                            for nd in (a, b, c):
+                                if nd not in node_to_vid_e:
+                                    uu, ss = uv_nodes_e[nd]
+                                    pt3 = _v_add(eval_bspline_surface(bss, uu, bss.v_min), _v_scale(dv_ext, ss))
+                                    node_to_vid_e[nd] = _alloc_vert(pt3)
+                            v0, v1, v2 = node_to_vid_e[a], node_to_vid_e[b], node_to_vid_e[c]
+                            if len({v0, v1, v2}) == 3:
+                                um = (uv_nodes_e[a][0] + uv_nodes_e[b][0] + uv_nodes_e[c][0]) / 3.0
+                                _emit_tri(v0, v1, v2, _v_scale(eval_bspline_surface_normal(bss, um, bss.v_min), sign))
+                        continue
+
                 proj = SurfaceUVProjector(bss, grid_n=13)
                 u_span = max(1e-9, bss.u_max - bss.u_min)
                 v_span = max(1e-9, bss.v_max - bss.v_min)
@@ -2536,6 +3665,7 @@ def tessellate_acis_model(
                         axis_idx = 1
                     if len(c_lo) >= 2 and len(c_hi) >= 2 and len(c_lo) + len(c_hi) == len(lp0):
                         ib, it = 0, 0
+                        strip_items: list[tuple[int, int, int, Vec3]] = []
                         while ib < len(c_lo) - 1 or it < len(c_hi) - 1:
                             if ib == len(c_lo) - 1:
                                 a, b, c = c_lo[ib], c_hi[it + 1], c_hi[it]
@@ -2554,7 +3684,10 @@ def tessellate_acis_model(
                             if len({v0, v1, v2}) == 3:
                                 um = (uv_nodes[a][0] + uv_nodes[b][0] + uv_nodes[c][0]) / 3.0
                                 vm = (uv_nodes[a][1] + uv_nodes[b][1] + uv_nodes[c][1]) / 3.0
-                                _emit_tri(v0, v1, v2, _v_scale(eval_bspline_surface_normal(bss, um, vm), sign))
+                                strip_items.append(
+                                    (v0, v1, v2, _v_scale(eval_bspline_surface_normal(bss, um, vm), sign))
+                                )
+                        _emit_oriented(strip_items)
                         continue
 
                 # If a closed periodic loop runs around the pole of a hemisphere or cylinder with 1 loop at v=const,
@@ -2564,8 +3697,32 @@ def tessellate_acis_model(
                 )
                 outer_n = node_loops[outer_idx]
                 holes_n = [node_loops[i] for i in range(len(node_loops)) if i != outer_idx]
-                combined_n = _bridge_holes_2d(outer_n, holes_n, uv_nodes) if holes_n else outer_n
-                base_tris = _ear_clip_2d(combined_n, uv_nodes)
+                base_tris = _cdt_loops_2d(outer_n, holes_n, uv_nodes)
+                _sliver = False
+                _uv_bad = False
+                if base_tris is None:
+                    # The face's own (u, v) outline is unusable (two vertices on the same (u, v), or the outline
+                    # crosses itself). Triangulate the outline in its best-fit plane instead.
+                    _why0 = _CDT_WHY[0]
+                    _p3 = {nd: local_verts[node_to_vid[nd]] for lp_n in node_loops for nd in lp_n}
+                    _puv = _best_plane_uv(list(_p3.keys()), _p3)
+                    if _puv is not None:
+                        _oi2 = max(
+                            range(len(node_loops)), key=lambda i: abs(_signed_area_2d([_puv[v] for v in node_loops[i]]))
+                        )
+                        base_tris = _cdt_loops_2d(
+                            node_loops[_oi2], [node_loops[i] for i in range(len(node_loops)) if i != _oi2], _puv
+                        )
+                        if base_tris is not None:
+                            _uv_bad = not _why0.startswith("two vertices")
+                if base_tris is None and len(node_loops) == 1:
+                    _zz = _zigzag_sliver(node_loops[0], {nd: local_verts[node_to_vid[nd]] for nd in node_loops[0]})
+                    if _zz is not None:
+                        base_tris = _zz
+                        _sliver = True
+                if base_tris is None:
+                    combined_n = _bridge_holes_2d(outer_n, holes_n, uv_nodes) if holes_n else outer_n
+                    base_tris = _ear_clip_2d(combined_n, uv_nodes)
 
                 if not base_tris and len(loops) == 1 and bss.u_degree <= 1 and bss.v_degree <= 1:
                     # Fallback planar projection for degenerate UV bilinear faces
@@ -2584,8 +3741,48 @@ def tessellate_acis_model(
                         _emit_tri(a, b, c, n_eff)
                     continue
 
-                # Insert interior NURBS grid points ONLY when curved (u_degree >= 2 or v_degree >= 2)
-                if base_tris and (bss.u_degree >= 2 or bss.v_degree >= 2):
+                if base_tris and (_sliver or _uv_bad):
+                    final_tris = base_tris
+                elif base_tris and _SAG_REL > 0.0:
+                    # Refine until the triangles follow the surface within a tolerance. The fixed grid of at most
+                    # 16 x 16 points below is far too coarse for a terrain-like surface with dozens of knot spans,
+                    # and it never refines bilinear (twisted) patches.
+                    _pos = {nd: local_verts[node_to_vid[nd]] for lp_n in node_loops for nd in lp_n}
+                    _locked = set()
+                    for lp_n in node_loops:
+                        for _i in range(len(lp_n)):
+                            _a, _b = lp_n[_i], lp_n[(_i + 1) % len(lp_n)]
+                            _locked.add((_a, _b) if _a < _b else (_b, _a))
+                    _xs = list(_pos.values())
+                    _diag = _v_len(
+                        (
+                            max(p[0] for p in _xs) - min(p[0] for p in _xs),
+                            max(p[1] for p in _xs) - min(p[1] for p in _xs),
+                            max(p[2] for p in _xs) - min(p[2] for p in _xs),
+                        )
+                    )
+                    _box = [nid]
+
+                    def _alloc_node(
+                        _p: Vec3, _uv: Vec2, _box: list[int] = _box, _n2v: dict[int, int] = node_to_vid
+                    ) -> int:
+                        _id = _box[0]
+                        _box[0] += 1
+                        _n2v[_id] = _alloc_vert(_p)
+                        return _id
+
+                    final_tris = _refine_sag(
+                        base_tris,
+                        uv_nodes,
+                        _pos,
+                        _locked,
+                        lambda _u, _v, _s=bss: eval_bspline_surface(_s, _u, _v),
+                        _alloc_node,
+                        max(_SAG_REL_SPLINE * _diag, 1e-12),
+                        max(_MAX_FACE_TRIS_SPLINE, 2 * len(base_tris)),
+                    )
+                    nid = _box[0]
+                elif base_tris and (bss.u_degree >= 2 or bss.v_degree >= 2):
                     us_all = [uv_nodes[v][0] for lp in node_loops for v in lp]
                     vs_all = [uv_nodes[v][1] for lp in node_loops for v in lp]
                     u_lo, u_hi = min(us_all), max(us_all)
@@ -2605,6 +3802,7 @@ def tessellate_acis_model(
                 else:
                     final_tris = base_tris
 
+                spline_items: list[tuple[int, int, int, Vec3]] = []
                 for a, b, c in final_tris:
                     for nd in (a, b, c):
                         if nd not in node_to_vid:
@@ -2616,34 +3814,184 @@ def tessellate_acis_model(
                     um = (uv_nodes[a][0] + uv_nodes[b][0] + uv_nodes[c][0]) / 3.0
                     vm = (uv_nodes[a][1] + uv_nodes[b][1] + uv_nodes[c][1]) / 3.0
                     exp_n = _v_scale(eval_bspline_surface_normal(bss, um, vm), sign)
-                    _emit_tri(v0, v1, v2, exp_n)
+                    spline_items.append((v0, v1, v2, exp_n))
+                _emit_oriented(spline_items)
 
             else:
                 warnings.append(f"Unsupported surface type '{stype}' on face ${fid} (skipped cleanly).")
 
-        # Apply body transform & units scaling, append to combined mesh
-        base_offset = len(all_vertices)
+        # curvature correction. For every triangle of an analytic curved face integrate the gap to
+        # the true surface with the edge-midpoint rule: gap volume = area / 3 * (sum of the three edge-midpoint gaps).
+        _marks2 = _face_marks + [(-1, len(local_faces))]
+        _shell_corr = 0.0
+        for (_f, _i0), (_, _i1) in itertools.pairwise(_marks2):
+            if _i1 <= _i0:
+                continue
+            _sid = next(
+                (
+                    r
+                    for r in _payload_refs(model.records[_f])
+                    if r >= 0 and r in model.records and model.records[r].entity_type.endswith("-surface")
+                ),
+                None,
+            )
+            if _sid is None:
+                continue
+            _st = model.records[_sid].entity_type
+            _nm = _payload_floats_and_vecs(model.records[_sid])
+            _proj = None
+            _pre = None
+            _pre_fac = 1.0
+            if _st == "sphere-surface" and len(_nm) >= 4:
+                _c0 = (_nm[0], _nm[1], _nm[2])
+                _R0 = abs(float(_nm[3]))
+
+                def _proj(_m: Vec3, _c0: Vec3 = _c0, _R0: float = _R0) -> Vec3 | None:
+                    _r = _v_sub(_m, _c0)
+                    _l = _v_len(_r)
+                    return _v_add(_c0, _v_scale(_r, _R0 / _l)) if _l > 1e-12 else None
+
+            elif _st == "torus-surface" and len(_nm) >= 8:
+                _c0 = (_nm[0], _nm[1], _nm[2])
+                _n0 = _v_norm((_nm[3], _nm[4], _nm[5]))
+                _RM, _rm0 = abs(float(_nm[6])), abs(float(_nm[7]))
+
+                def _proj(
+                    _m: Vec3, _c0: Vec3 = _c0, _n0: Vec3 = _n0, _RM: float = _RM, _rm0: float = _rm0
+                ) -> Vec3 | None:
+                    _r = _v_sub(_m, _c0)
+                    _rad = _v_sub(_r, _v_scale(_n0, _v_dot(_r, _n0)))
+                    _l = _v_len(_rad)
+                    if _l < 1e-12:
+                        return None
+                    _cq = _v_add(_c0, _v_scale(_rad, _RM / _l))
+                    _t = _v_sub(_m, _cq)
+                    _lt = _v_len(_t)
+                    return _v_add(_cq, _v_scale(_t, _rm0 / _lt)) if _lt > 1e-12 else None
+
+            elif _st == "cone-surface" and len(_nm) >= 12:
+                _c0 = (_nm[0], _nm[1], _nm[2])
+                _n0 = _v_norm((_nm[3], _nm[4], _nm[5]))
+                _rt0 = float(_nm[9]) if abs(_nm[9]) > 1e-12 else 1.0
+                if abs(_rt0 - 1.0) > 1e-9:
+                    # elliptical cross-section: squash the minor direction so the section becomes a circle,
+                    # integrate the gap there, and scale the gap volume back by the same factor
+                    _mj = (_nm[6], _nm[7], _nm[8])
+                    _ue = _v_norm(_mj)
+                    _ve = _v_norm(_v_cross(_n0, _ue))
+
+                    def _pre(_p: Vec3, _c0: Vec3 = _c0, _ve: Vec3 = _ve, _rt0: float = _rt0) -> Vec3:
+                        _r = _v_sub(_p, _c0)
+                        return _v_add(_p, _v_scale(_ve, _v_dot(_r, _ve) * (1.0 / _rt0 - 1.0)))
+
+                    _pre_fac = abs(_rt0)
+                # radius as a linear function of height, fitted from the face's own vertices (all on the surface)
+                _vs = {v for t in local_faces[_i0:_i1] for v in t}
+                _zz, _rr = [], []
+                for v in _vs:
+                    _r = _v_sub(_pre(local_verts[v]) if _pre is not None else local_verts[v], _c0)
+                    _z = _v_dot(_r, _n0)
+                    _zz.append(_z)
+                    _rr.append(_v_len(_v_sub(_r, _v_scale(_n0, _z))))
+                _zm = sum(_zz) / len(_zz)
+                _rmn = sum(_rr) / len(_rr)
+                _szz = sum((z - _zm) ** 2 for z in _zz)
+                _k0 = (
+                    sum((z - _zm) * (r - _rmn) for z, r in zip(_zz, _rr)) / _szz
+                    if abs(_nm[10]) > 1e-12 and _szz > 1e-18
+                    else 0.0
+                )
+
+                def _proj(
+                    _m: Vec3, _c0: Vec3 = _c0, _n0: Vec3 = _n0, _zm: float = _zm, _rmn: float = _rmn, _k0: float = _k0
+                ) -> Vec3 | None:
+                    _r = _v_sub(_m, _c0)
+                    _z = _v_dot(_r, _n0)
+                    _rad = _v_sub(_r, _v_scale(_n0, _z))
+                    _l = _v_len(_rad)
+                    if _l < 1e-12:
+                        return None
+                    return _v_add(_v_add(_c0, _v_scale(_n0, _z)), _v_scale(_rad, (_rmn + _k0 * (_z - _zm)) / _l))
+
+            if _proj is None:
+                continue
+            _fc = 0.0
+            _ok = True
+            for _a, _b, _c in local_faces[_i0:_i1]:
+                _pa, _pb, _pc = local_verts[_a], local_verts[_b], local_verts[_c]
+                if _pre is not None:
+                    _pa, _pb, _pc = _pre(_pa), _pre(_pb), _pre(_pc)
+                _nn = _v_cross(_v_sub(_pb, _pa), _v_sub(_pc, _pa))
+                _ar2 = _v_len(_nn)
+                if _ar2 < 1e-300:
+                    continue
+                _nn = _v_scale(_nn, 1.0 / _ar2)
+                _g = 0.0
+                for _p, _q in ((_pa, _pb), (_pb, _pc), (_pc, _pa)):
+                    _m = _v_scale(_v_add(_p, _q), 0.5)
+                    _pp = _proj(_m)
+                    if _pp is None:
+                        _ok = False
+                        break
+                    _dv = _v_sub(_pp, _m)
+                    if _v_len(_dv) > 0.2 * _v_len(_v_sub(_p, _q)):
+                        _ok = False  # triangle far from the surface: the small-gap rule does not apply
+                        break
+                    _g += _v_dot(_dv, _nn)
+                if not _ok:
+                    break
+                _fc += 0.5 * _ar2 / 3.0 * _g
+            if _ok:
+                _shell_corr += _fc * _pre_fac
+        vol_corr[0] += _shell_corr * (abs(scale) * units_mm) ** 3
+
+        # Apply body transform & units scaling, append to target mesh chunk
+        out_verts = all_vertices if target_verts is None else target_verts
+        out_faces = all_faces if target_faces is None else target_faces
+        base_offset = len(out_verts)
         for pt in local_verts:
-            all_vertices.append(_apply_transform(pt, mat, trans, scale, units_mm))
+            out_verts.append(_apply_transform(pt, mat, trans, scale, units_mm))
         for i0, i1, i2 in local_faces:
             if flip_winding:
-                all_faces.append((base_offset + i0, base_offset + i2, base_offset + i1))
+                out_faces.append((base_offset + i0, base_offset + i2, base_offset + i1))
             else:
-                all_faces.append((base_offset + i0, base_offset + i1, base_offset + i2))
+                out_faces.append((base_offset + i0, base_offset + i1, base_offset + i2))
 
     body_ids = _collect_bodies()
     if not body_ids:
         warnings.append("No ACIS body entity found in model.")
 
+    body_chunks: list[tuple[list[Vec3], list[tuple[int, int, int]], float]] = []
     for bid in body_ids:
         brec = model.records[bid]
         tref = _find_ref_by_type(model, brec, "transform")
         mat, trans, scale, reflect = _extract_transform(model, tref)
         lump_head = _find_ref_by_type(model, brec, "lump")
+        bv: list[Vec3] = []
+        bf: list[tuple[int, int, int]] = []
+        corr_before = vol_corr[0]
         for lid in _walk_linked(lump_head, "lump", next_ref_slot=0):
             shell_head = _find_ref_by_type(model, model.records[lid], "shell")
             for sid in _walk_linked(shell_head, "shell", next_ref_slot=0):
-                _tessellate_shell(sid, mat, trans, scale, flip_winding=reflect)
+                _tessellate_shell(sid, mat, trans, scale, flip_winding=reflect, target_verts=bv, target_faces=bf)
+        if bf:
+            body_chunks.append((bv, bf, vol_corr[0] - corr_before))
+
+    selected_chunks = body_chunks
+    if entity_type == "3DSOLID" and len(body_chunks) > 1:
+        watertight_chunks = [
+            chunk
+            for chunk in body_chunks
+            if compute_mesh_diagnostics(chunk[0], chunk[1], is_open_sheet=False).is_watertight_manifold
+        ]
+        if watertight_chunks and len(watertight_chunks) < len(body_chunks):
+            selected_chunks = watertight_chunks
+
+    for bv, bf, _bc in selected_chunks:
+        base_off = len(all_vertices)
+        all_vertices.extend(bv)
+        for i0, i1, i2 in bf:
+            all_faces.append((base_off + i0, base_off + i1, base_off + i2))
 
     is_open_sheet = entity_type in {
         "REGION",
@@ -2665,6 +4013,7 @@ def tessellate_acis_model(
         section=section,
         handle=handle,
         source_format=model.source_format,
+        volume_correction=sum(chunk[2] for chunk in selected_chunks),
     )
 
 
@@ -2764,8 +4113,59 @@ class LoadedAcisModel:
     insert_placement: DxfInsertPlacement | None = None
 
 
-def _infer_standalone_entity_type(model: AcisModel) -> str:
+def _body_ids(model: AcisModel) -> list[int]:
+    return [idx for idx, r in sorted(model.records.items()) if r.entity_type == "body"]
+
+
+def _body_of_face(model: AcisModel, face: AcisRecord) -> int | None:
+    """The body a face belongs to (face -> shell -> lump -> body), or None when the chain is broken."""
+    rec: AcisRecord | None = face
+    for prefix in ("shell", "lump", "body"):
+        ref = _find_ref_by_type(model, rec, prefix) if rec is not None else None
+        if ref is None:
+            return None
+        rec = model.records[ref]
+        if prefix == "body":
+            return ref
+    return None
+
+
+def _split_standalone_bodies(model: AcisModel) -> list[tuple[AcisModel, list[AcisRecord]]]:
+    """One model per ACIS body, as AutoCAD's ACISIN makes one entity per body.
+
+    A standalone .sat/.sab file can hold several bodies: the parts of an assembly, or a solid plus loose sheet
+    faces. Building them as one model merges them into one entity, and sheet faces that repeat the solid's faces
+    add the solid's volume a second time. Each returned model keeps all records (so subtype references stay
+    valid); the lumps of the other bodies are unlinked from their body records. With a single body the model is
+    returned unchanged. The second item of each pair is the list of the body's faces.
+    """
+    bodies = _body_ids(model)
     faces = [r for r in model.records.values() if r.entity_type == "face"]
+    if len(bodies) <= 1:
+        return [(model, faces)]
+    owner = {id(f): _body_of_face(model, f) for f in faces}
+    out: list[tuple[AcisModel, list[AcisRecord]]] = []
+    for keep in bodies:
+        records = dict(model.records)
+        for other in bodies:
+            if other == keep:
+                continue
+            rec = model.records[other]
+            tokens = [
+                ("ref", -1)
+                if _is_ref(tk) and tk[1] in model.records and model.records[tk[1]].entity_type == "lump"
+                else tk
+                for tk in rec.tokens
+            ]
+            records[other] = replace(rec, tokens=tokens)
+        sub = AcisModel(header=model.header, records=records, source_format=model.source_format)
+        out.append((sub, [f for f in faces if owner[id(f)] == keep]))
+    return out
+
+
+def _infer_standalone_entity_type(model: AcisModel, faces: list[AcisRecord] | None = None) -> str:
+    if faces is None:
+        faces = [r for r in model.records.values() if r.entity_type == "face"]
     if not faces:
         return "3DSOLID"
     double_count = sum(1 for f in faces if _face_is_double_sided(f))
@@ -2810,28 +4210,31 @@ def load_acis_models(
     for idx, ent in enumerate(extracted, 1):
         model = parse_acis_sab(ent.sab_bytes) if ent.format_kind == "sab" else parse_acis_sat(ent.sat_text)
         if is_standalone:
-            name = base_stem
-            entity_type = _infer_standalone_entity_type(model)
+            parts = _split_standalone_bodies(model)
+            named = [
+                (base_stem if k == 0 else f"{base_stem}_body{k + 1}", sub, _infer_standalone_entity_type(sub, faces))
+                for k, (sub, faces) in enumerate(parts)
+            ]
         else:
             sec_tag = f"_{ent.section}" if ent.section != "ENTITIES" else ""
-            name = f"{ent.entity_type}{sec_tag}_{ent.handle or idx}"
-            entity_type = ent.entity_type
+            named = [(f"{ent.entity_type}{sec_tag}_{ent.handle or idx}", model, ent.entity_type)]
 
-        lm = LoadedAcisModel(
-            name=name,
-            entity_type=entity_type,
-            source_format=model.source_format,
-            model=model,
-            section=ent.section,
-            handle=ent.handle,
-            block_name=ent.block_name,
-        )
-        if ent.section == "BLOCKS":
-            block_models.setdefault(ent.block_name, []).append(lm)
-            if include_blocks:
+        for name, sub_model, entity_type in named:
+            lm = LoadedAcisModel(
+                name=name,
+                entity_type=entity_type,
+                source_format=sub_model.source_format,
+                model=sub_model,
+                section=ent.section,
+                handle=ent.handle,
+                block_name=ent.block_name,
+            )
+            if ent.section == "BLOCKS":
+                block_models.setdefault(ent.block_name, []).append(lm)
+                if include_blocks:
+                    results.append(lm)
+            else:
                 results.append(lm)
-        else:
-            results.append(lm)
 
     if resolve_inserts and inserts:
         for ins_i, ins in enumerate(inserts, 1):
